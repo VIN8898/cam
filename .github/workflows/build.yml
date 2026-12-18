@@ -60,9 +60,9 @@ jobs:
           )
           assert n1 == 1, f"WCNSS block match count: {n1}"
 
-          # 2. 移除静态音频 XML 校验
+          # 2. 移除静态音频 XML 校验（修正：原始字符串中不要转义双引号）
           text, n2 = re.subn(
-              r"(?ms)^# --- Static audio XMLs:.*?(?=^if \[ -n \"\$MNT\" \]; then)",
+              r'(?ms)^# --- Static audio XMLs:.*?(?=^if \[ -n "\$MNT" \]; then)',
               "",
               text,
           )
@@ -120,6 +120,11 @@ jobs:
           )
           assert n9 == 1, f"OK log match count: {n9}"
 
+          # 修正：仅检查非注释代码行，避免顶部说明注释里的 WCNSS_qcom_cfg.ini 误报
+          code_only = "\n".join(
+              line for line in text.splitlines()
+              if not line.lstrip().startswith("#")
+          )
           for forbidden in (
               "WCNSS_qcom_cfg",
               "mixer_paths",
@@ -128,7 +133,7 @@ jobs:
               "X1VInf4kSettingsOverlay",
               "system/product/overlay",
           ):
-              assert forbidden not in text, f"Forbidden token remained: {forbidden}"
+              assert forbidden not in code_only, f"Forbidden token remained in code: {forbidden}"
 
           with open("work/clean/customize.sh", "w", encoding="utf-8", newline="\n") as f:
               f.write(text)
@@ -139,13 +144,13 @@ jobs:
           cat << 'EOF' > work/clean/module.prop
           id=x1v_camera_only
           name=X1V Camera Only (Clean)
-          version=v1.0.1
-          versionCode=101
+          version=v1.0.2
+          versionCode=102
           author=Vincent
           description=Pure camera module (48mm 2x, 1 VI AI-AE/Zunda/OIS, ISP/MFNR/Night). No system.prop, no sepolicy.rule, no post-fs-data, no UFS/CPU/TCP/Wi-Fi/audio/4K tweaks.
           EOF
 
-          # 精简 service.sh：仅保留一次性清理相机能力缓存（无任何系统调优旋钮）
+          # 精简 service.sh：仅保留一次性清理相机能力缓存
           cat << 'EOF' > work/clean/service.sh
           #!/system/bin/sh
           MODDIR=${0%/*}
@@ -169,7 +174,7 @@ jobs:
           exit 0
           EOF
 
-          # 精简 uninstall.sh：仅清理相机缓存，绝不重置 4K 或 DPI
+          # 精简 uninstall.sh：仅清理相机缓存，不重置 4K 或 DPI
           cat << 'EOF' > work/clean/uninstall.sh
           #!/system/bin/sh
           wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
@@ -185,7 +190,9 @@ jobs:
           EOF
 
           chmod 0755 work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh
-          sh -n work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh
+          for s in work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh; do
+            sh -n "$s"
+          done
 
           (cd work/clean && zip -r ../../dist/x1v-camera-only.zip module.prop customize.sh service.sh uninstall.sh isp zygisk system)
 
