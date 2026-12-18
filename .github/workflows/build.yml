@@ -1,0 +1,90 @@
+name: Build X1V Camera Only Module
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-camera-only:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch v0.5.11 and strip non-camera components
+        run: |
+          set -euo pipefail
+          mkdir -p dist work/src
+
+          python3 - << 'PY'
+          import json, os, sys, urllib.request
+
+          url = "https://api.github.com/repos/ryncsn/xperia-1-v-infinity/releases/tags/v0.5.11"
+          req = urllib.request.Request(url, headers={
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "x1v-camera-only-builder",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+          })
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+
+          assets = data.get("assets", [])
+          match = next((a for a in assets if a.get("name") == "x1v-inf-core-v0.5.11.zip"), None)
+          if not match:
+              print("Asset x1v-inf-core-v0.5.11.zip not found. Available:", [a.get("name") for a in assets], file=sys.stderr)
+              sys.exit(1)
+
+          dl_url = match["browser_download_url"]
+          print("Downloading:", dl_url)
+          dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "x1v-camera-only-builder"})
+          with urllib.request.urlopen(dl_req, timeout=120) as resp, open("work/orig.zip", "wb") as f:
+              f.write(resp.read())
+          PY
+
+          unzip -q work/orig.zip -d work/src
+
+          # 导出原包脚本文本供审计（不打进刷机包）
+          {
+            echo "=== Original Archive Entries ==="
+            unzip -l work/orig.zip
+            for f in module.prop system.prop post-fs-data.sh service.sh sepolicy.rule uninstall.sh customize.sh; do
+              if [ -f "work/src/$f" ]; then
+                echo ""
+                echo "========== $f =========="
+                cat "work/src/$f"
+              fi
+            done
+          } > dist/audit-scripts.txt
+
+          echo "=== Non-camera / risky keyword scan ==="
+          grep -niE 'overlay|4k|audio|mixer|resourcemanager|surface_flinger|display|ufs|cpu|zygisk|chrome|webview|resetprop' dist/audit-scripts.txt || true
+
+          # 剥离 4K Overlay（已由独立的 x1v-4k-rro.zip 负责）和音频 XML
+          rm -rf work/src/system/product/overlay
+          rm -rf work/src/system/vendor/etc/audio
+          find work/src/system -type d -empty -delete 2>/dev/null || true
+
+          # 写入独立 module.prop，避免与 x1v_4k_rro 冲突
+          cat << 'EOF' > work/src/module.prop
+          id=x1v_camera_only
+          name=X1V Camera Only
+          version=v1.0.0
+          versionCode=100
+          author=Vincent
+          description=Camera-only module (48mm 2x, 1 VI AI-AE/SR, ISP/MFNR/OIS). 4K overlays and audio XMLs removed.
+          EOF
+
+          chmod 0755 work/src/*.sh 2>/dev/null || true
+
+          (cd work/src && zip -r ../../dist/x1v-camera-only.zip . -x "*.git*" "*.DS_Store")
+
+          echo "=== Final x1v-camera-only.zip contents ==="
+          unzip -l dist/x1v-camera-only.zip
+          unzip -l dist/x1v-camera-only.zip | awk '{print $4}' | grep -qx 'module.prop'
+          ls -lh dist/
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UNZIP-FIRST-x1v-camera-only
+          path: dist/*
