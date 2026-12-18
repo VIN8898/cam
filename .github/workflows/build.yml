@@ -1,4 +1,4 @@
-name: Build X1V Camera Only Module
+name: Build X1V Camera Only (Clean)
 
 on:
   push:
@@ -6,15 +6,15 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-camera-only:
+  build-camera-clean:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Fetch v0.5.11 and strip non-camera components
+      - name: Fetch v0.5.11 and build strictly camera-only module
         run: |
           set -euo pipefail
-          mkdir -p dist work/src
+          mkdir -p dist work/src work/clean/isp work/clean/zygisk work/clean/system/vendor/camera
 
           python3 - << 'PY'
           import json, os, sys, urllib.request
@@ -22,69 +22,186 @@ jobs:
           url = "https://api.github.com/repos/ryncsn/xperia-1-v-infinity/releases/tags/v0.5.11"
           req = urllib.request.Request(url, headers={
               "Accept": "application/vnd.github+json",
-              "User-Agent": "x1v-camera-only-builder",
+              "User-Agent": "x1v-camera-clean-builder",
               "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
           })
           with urllib.request.urlopen(req, timeout=30) as resp:
               data = json.loads(resp.read().decode("utf-8"))
 
-          assets = data.get("assets", [])
-          match = next((a for a in assets if a.get("name") == "x1v-inf-core-v0.5.11.zip"), None)
+          match = next((a for a in data.get("assets", []) if a.get("name") == "x1v-inf-core-v0.5.11.zip"), None)
           if not match:
-              print("Asset x1v-inf-core-v0.5.11.zip not found. Available:", [a.get("name") for a in assets], file=sys.stderr)
+              print("Asset not found:", [a.get("name") for a in data.get("assets", [])], file=sys.stderr)
               sys.exit(1)
 
-          dl_url = match["browser_download_url"]
-          print("Downloading:", dl_url)
-          dl_req = urllib.request.Request(dl_url, headers={"User-Agent": "x1v-camera-only-builder"})
+          dl_req = urllib.request.Request(match["browser_download_url"], headers={"User-Agent": "x1v-camera-clean-builder"})
           with urllib.request.urlopen(dl_req, timeout=120) as resp, open("work/orig.zip", "wb") as f:
               f.write(resp.read())
           PY
 
           unzip -q work/orig.zip -d work/src
 
-          # 导出原包脚本文本供审计（不打进刷机包）
-          {
-            echo "=== Original Archive Entries ==="
-            unzip -l work/orig.zip
-            for f in module.prop system.prop post-fs-data.sh service.sh sepolicy.rule uninstall.sh customize.sh; do
-              if [ -f "work/src/$f" ]; then
-                echo ""
-                echo "========== $f =========="
-                cat "work/src/$f"
-              fi
-            done
-          } > dist/audit-scripts.txt
+          # 仅复制相机核心资产
+          cp work/src/isp/*.delta work/clean/isp/
+          cp work/src/zygisk/arm64-v8a.so work/clean/zygisk/
+          cp work/src/system/vendor/camera/*.dat work/clean/system/vendor/camera/
 
-          echo "=== Non-camera / risky keyword scan ==="
-          grep -niE 'overlay|4k|audio|mixer|resourcemanager|surface_flinger|display|ufs|cpu|zygisk|chrome|webview|resetprop' dist/audit-scripts.txt || true
+          # 精准裁剪 customize.sh（保留全部 13 个 SHA-256 校验与二进制偏移不变，新增 patch_report.txt）
+          python3 - << 'PY'
+          import re
 
-          # 剥离 4K Overlay（已由独立的 x1v-4k-rro.zip 负责）和音频 XML
-          rm -rf work/src/system/product/overlay
-          rm -rf work/src/system/vendor/etc/audio
-          find work/src/system -type d -empty -delete 2>/dev/null || true
+          with open("work/src/customize.sh", "r", encoding="utf-8") as f:
+              text = f.read().replace("\r\n", "\n")
 
-          # 写入独立 module.prop，避免与 x1v_4k_rro 冲突
-          cat << 'EOF' > work/src/module.prop
+          # 1. 移除 Wi-Fi 日志补丁
+          text, n1 = re.subn(
+              r"(?ms)^# --- WCNSS_qcom_cfg\.ini:.*?(?=^# --- Static audio XMLs:)",
+              "",
+              text,
+          )
+          assert n1 == 1, f"WCNSS block match count: {n1}"
+
+          # 2. 移除静态音频 XML 校验
+          text, n2 = re.subn(
+              r"(?ms)^# --- Static audio XMLs:.*?(?=^if \[ -n \"\$MNT\" \]; then)",
+              "",
+              text,
+          )
+          assert n2 == 1, f"Audio block match count: {n2}"
+
+          # 3. 移除 4K Settings RRO 校验
+          text, n3 = re.subn(
+              r"(?ms)^# --- 4K Settings RRO.*?(?=^# Magisk applies set_default_perm)",
+              "",
+              text,
+          )
+          assert n3 == 1, f"4K RRO block match count: {n3}"
+
+          # 4. 移除 overlay SELinux 重标与 4K 提示
+          text, n4 = re.subn(
+              r'(?m)^set_perm_recursive "\$MODPATH/system/product/overlay".*\n',
+              "",
+              text,
+          )
+          assert n4 == 1, f"overlay set_perm match count: {n4}"
+
+          text, n5 = re.subn(
+              r'(?m)^ui_print "- Note: 4K stays off by default;.*(?:\n|$)',
+              "",
+              text,
+          )
+          assert n5 == 1, f"4K note match count: {n5}"
+
+          # 5. 记录每个相机补丁的命中/跳过/失败状态与实际 SHA-256
+          text, n6 = re.subn(
+              r'(?m)^(SV="\$MODPATH/system/vendor")\n',
+              r'\1\nREPORT="$MODPATH/patch_report.txt"\necho "=== X1V Camera Patch Report ($(getprop ro.build.display.id)) ===" > "$REPORT"\n',
+              text,
+          )
+          assert n6 == 1, f"SV init match count: {n6}"
+
+          text, n7 = re.subn(
+              r'(?m)^([ \t]*)(ui_print "! Skipping \$4: unexpected /vendor/\$1 \(\$\{_h:-unreadable\}\)\.")\n',
+              r'\1\2\n\1echo "SKIP | $1 | got=${_h:-unreadable} | expected=$2" >> "$REPORT"\n',
+              text,
+          )
+          assert n7 == 1, f"SKIP log match count: {n7}"
+
+          text, n8 = re.subn(
+              r'(?m)^([ \t]*)(ui_print "! \$4: patch verification failed; keeping stock\.")\n',
+              r'\1\2\n\1echo "FAIL | $1 | got=$(sha "$_dst") | expected=$3" >> "$REPORT"\n',
+              text,
+          )
+          assert n8 == 1, f"FAIL log match count: {n8}"
+
+          text, n9 = re.subn(
+              r'(?m)^([ \t]*)(ui_print "- Patched \$4\.")\n',
+              r'\1\2\n\1echo "OK   | $1 | sha=$3" >> "$REPORT"\n',
+              text,
+          )
+          assert n9 == 1, f"OK log match count: {n9}"
+
+          for forbidden in (
+              "WCNSS_qcom_cfg",
+              "mixer_paths",
+              "resourcemanager",
+              "audio_policy",
+              "X1VInf4kSettingsOverlay",
+              "system/product/overlay",
+          ):
+              assert forbidden not in text, f"Forbidden token remained: {forbidden}"
+
+          with open("work/clean/customize.sh", "w", encoding="utf-8", newline="\n") as f:
+              f.write(text)
+          print("Cleaned customize.sh successfully.")
+          PY
+
+          # 独立 module.prop
+          cat << 'EOF' > work/clean/module.prop
           id=x1v_camera_only
-          name=X1V Camera Only
-          version=v1.0.0
-          versionCode=100
+          name=X1V Camera Only (Clean)
+          version=v1.0.1
+          versionCode=101
           author=Vincent
-          description=Camera-only module (48mm 2x, 1 VI AI-AE/SR, ISP/MFNR/OIS). 4K overlays and audio XMLs removed.
+          description=Pure camera module (48mm 2x, 1 VI AI-AE/Zunda/OIS, ISP/MFNR/Night). No system.prop, no sepolicy.rule, no post-fs-data, no UFS/CPU/TCP/Wi-Fi/audio/4K tweaks.
           EOF
 
-          chmod 0755 work/src/*.sh 2>/dev/null || true
+          # 精简 service.sh：仅保留一次性清理相机能力缓存（无任何系统调优旋钮）
+          cat << 'EOF' > work/clean/service.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
 
-          (cd work/src && zip -r ../../dist/x1v-camera-only.zip . -x "*.git*" "*.DS_Store")
+          wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
 
-          echo "=== Final x1v-camera-only.zip contents ==="
+          STAMP="$MODDIR/.cam_cache_cleared_v$(grep '^versionCode=' "$MODDIR/module.prop" | cut -d= -f2)"
+          if [ ! -f "$STAMP" ]; then
+            (
+              wait_prop sys.boot_completed 1 360 && wait_prop sys.user.0.ce_available true 360 || exit 0
+              sleep 1
+              for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
+                am force-stop "$_pkg"
+                rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml
+              done
+              rm -f "$MODDIR"/.cam_cache_cleared_v*
+              touch "$STAMP"
+            ) </dev/null >/dev/null 2>&1 &
+          fi
+
+          exit 0
+          EOF
+
+          # 精简 uninstall.sh：仅清理相机缓存，绝不重置 4K 或 DPI
+          cat << 'EOF' > work/clean/uninstall.sh
+          #!/system/bin/sh
+          wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
+          (
+            wait_prop sys.boot_completed 1 360 && wait_prop sys.user.0.ce_available true 360 || exit 0
+            sleep 1
+            for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
+              am force-stop "$_pkg"
+              rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml
+            done
+          ) </dev/null >/dev/null 2>&1 &
+          exit 0
+          EOF
+
+          chmod 0755 work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh
+          sh -n work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh
+
+          (cd work/clean && zip -r ../../dist/x1v-camera-only.zip module.prop customize.sh service.sh uninstall.sh isp zygisk system)
+
+          echo "=== Final Archive Contents ==="
           unzip -l dist/x1v-camera-only.zip
           unzip -l dist/x1v-camera-only.zip | awk '{print $4}' | grep -qx 'module.prop'
+          for bad in system.prop sepolicy.rule post-fs-data.sh overlay audio; do
+            if unzip -l dist/x1v-camera-only.zip | grep -q "$bad"; then
+              echo "ERROR: unexpected entry matching $bad"
+              exit 1
+            fi
+          done
           ls -lh dist/
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: UNZIP-FIRST-x1v-camera-only
-          path: dist/*
+          name: UNZIP-FIRST-x1v-camera-clean
+          path: dist/x1v-camera-only.zip
