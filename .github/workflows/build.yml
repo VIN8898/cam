@@ -1,4 +1,4 @@
-name: Build X1V Camera Only (Clean)
+name: Build X1V Camera Only (Clean + HAL Reload)
 
 on:
   push:
@@ -52,7 +52,6 @@ jobs:
           with open("work/src/customize.sh", "r", encoding="utf-8") as f:
               text = f.read().replace("\r\n", "\n")
 
-          # 1. 移除 Wi-Fi 日志补丁
           text, n1 = re.subn(
               r"(?ms)^# --- WCNSS_qcom_cfg\.ini:.*?(?=^# --- Static audio XMLs:)",
               "",
@@ -60,7 +59,6 @@ jobs:
           )
           assert n1 == 1, f"WCNSS block match count: {n1}"
 
-          # 2. 移除静态音频 XML 校验（修正：原始字符串中不要转义双引号）
           text, n2 = re.subn(
               r'(?ms)^# --- Static audio XMLs:.*?(?=^if \[ -n "\$MNT" \]; then)',
               "",
@@ -68,7 +66,6 @@ jobs:
           )
           assert n2 == 1, f"Audio block match count: {n2}"
 
-          # 3. 移除 4K Settings RRO 校验
           text, n3 = re.subn(
               r"(?ms)^# --- 4K Settings RRO.*?(?=^# Magisk applies set_default_perm)",
               "",
@@ -76,7 +73,6 @@ jobs:
           )
           assert n3 == 1, f"4K RRO block match count: {n3}"
 
-          # 4. 移除 overlay SELinux 重标与 4K 提示
           text, n4 = re.subn(
               r'(?m)^set_perm_recursive "\$MODPATH/system/product/overlay".*\n',
               "",
@@ -91,7 +87,6 @@ jobs:
           )
           assert n5 == 1, f"4K note match count: {n5}"
 
-          # 5. 记录每个相机补丁的命中/跳过/失败状态与实际 SHA-256
           text, n6 = re.subn(
               r'(?m)^(SV="\$MODPATH/system/vendor")\n',
               r'\1\nREPORT="$MODPATH/patch_report.txt"\necho "=== X1V Camera Patch Report ($(getprop ro.build.display.id)) ===" > "$REPORT"\n',
@@ -120,7 +115,6 @@ jobs:
           )
           assert n9 == 1, f"OK log match count: {n9}"
 
-          # 修正：仅检查非注释代码行，避免顶部说明注释里的 WCNSS_qcom_cfg.ini 误报
           code_only = "\n".join(
               line for line in text.splitlines()
               if not line.lstrip().startswith("#")
@@ -140,41 +134,80 @@ jobs:
           print("Cleaned customize.sh successfully.")
           PY
 
-          # 独立 module.prop
           cat << 'EOF' > work/clean/module.prop
           id=x1v_camera_only
           name=X1V Camera Only (Clean)
-          version=v1.0.2
-          versionCode=102
+          version=v1.0.3
+          versionCode=103
           author=Vincent
-          description=Pure camera module (48mm 2x, 1 VI AI-AE/Zunda/OIS, ISP/MFNR/Night). No system.prop, no sepolicy.rule, no post-fs-data, no UFS/CPU/TCP/Wi-Fi/audio/4K tweaks.
+          description=Pure camera module (48mm 2x, 1 VI AI-AE/Zunda/OIS, ISP/MFNR/Night) with silent boot camera HAL reload. No UI launch, no system.prop/sepolicy/4K/audio tweaks.
           EOF
 
-          # 精简 service.sh：仅保留一次性清理相机能力缓存
+          # 后台静默重启一次相机 HAL（绝不拉起任何相机 App 界面）
           cat << 'EOF' > work/clean/service.sh
           #!/system/bin/sh
           MODDIR=${0%/*}
+          PATCHED_SHA="5333ac762e244dfdd88862b0c57892c1a5166a7feb2d135351c2b0dcecd029ea"
+          LOG="$MODDIR/hal_restart.log"
 
-          wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
+          wait_prop() {
+            _n=0
+            until [ "$(getprop "$1")" = "$2" ]; do
+              [ $((_n += 1)) -gt "$3" ] && return 1
+              sleep 5
+            done
+          }
 
-          STAMP="$MODDIR/.cam_cache_cleared_v$(grep '^versionCode=' "$MODDIR/module.prop" | cut -d= -f2)"
-          if [ ! -f "$STAMP" ]; then
-            (
-              wait_prop sys.boot_completed 1 360 && wait_prop sys.user.0.ce_available true 360 || exit 0
-              sleep 1
+          (
+            wait_prop sys.boot_completed 1 60 || exit 0
+
+            _n=0
+            while [ "$(sha256sum /vendor/camera/supported.dat 2>/dev/null | cut -d' ' -f1)" != "$PATCHED_SHA" ]; do
+              _n=$((_n + 1))
+              [ "$_n" -gt 20 ] && { echo "SKIP: supported.dat not patched after wait" > "$LOG"; exit 0; }
+              sleep 2
+            done
+
+            CP_OLD="$(pidof vendor.somc.hardware.camera.provider@1.0-service 2>/dev/null)"
+            CS_OLD="$(pidof cameraserver 2>/dev/null)"
+            [ -n "$CP_OLD" ] && kill $CP_OLD 2>/dev/null
+            sleep 2
+            [ -n "$CS_OLD" ] && kill $CS_OLD 2>/dev/null
+            sleep 4
+
+            CP_NEW="$(pidof vendor.somc.hardware.camera.provider@1.0-service 2>/dev/null)"
+            CS_NEW="$(pidof cameraserver 2>/dev/null)"
+            {
+              echo "time=$(date '+%Y-%m-%d %H:%M:%S')"
+              echo "OLD provider=${CP_OLD:-none} cameraserver=${CS_OLD:-none}"
+              echo "NEW provider=${CP_NEW:-none} cameraserver=${CS_NEW:-none}"
+            } > "$LOG"
+
+            wait_prop sys.user.0.ce_available true 360 || exit 0
+            sleep 1
+            STAMP="$MODDIR/.cam_cache_cleared_v$(grep '^versionCode=' "$MODDIR/module.prop" | cut -d= -f2)"
+            XML0="/data/user/0/com.sonymobile.photopro/shared_prefs/com.sonymobile.photopro.supported_values.0.xml"
+            NEED_CLEAR=0
+            [ ! -f "$STAMP" ] && NEED_CLEAR=1
+            if [ -f "$XML0" ] && grep -q 'name="sony-hybrid-zoom-ratio-range-values">0\.0x0\.0<' "$XML0"; then
+              NEED_CLEAR=1
+            fi
+            if [ "$NEED_CLEAR" = "1" ]; then
               for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
                 am force-stop "$_pkg"
                 rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml
               done
               rm -f "$MODDIR"/.cam_cache_cleared_v*
               touch "$STAMP"
-            ) </dev/null >/dev/null 2>&1 &
-          fi
+              echo "cache_cleared=1" >> "$LOG"
+            else
+              echo "cache_cleared=0" >> "$LOG"
+            fi
+          ) </dev/null >/dev/null 2>&1 &
 
           exit 0
           EOF
 
-          # 精简 uninstall.sh：仅清理相机缓存，不重置 4K 或 DPI
           cat << 'EOF' > work/clean/uninstall.sh
           #!/system/bin/sh
           wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
@@ -195,9 +228,6 @@ jobs:
           done
 
           (cd work/clean && zip -r ../../dist/x1v-camera-only.zip module.prop customize.sh service.sh uninstall.sh isp zygisk system)
-
-          echo "=== Final Archive Contents ==="
-          unzip -l dist/x1v-camera-only.zip
           unzip -l dist/x1v-camera-only.zip | awk '{print $4}' | grep -qx 'module.prop'
           for bad in system.prop sepolicy.rule post-fs-data.sh overlay audio; do
             if unzip -l dist/x1v-camera-only.zip | grep -q "$bad"; then
