@@ -1,244 +1,96 @@
-name: Build X1V Camera Only (Clean + HAL Reload)
+name: Build x1v_camera_only (48mm Only)
 
 on:
   push:
-    branches: [ main ]
   workflow_dispatch:
 
 jobs:
-  build-camera-clean:
+  build:
     runs-on: ubuntu-latest
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Fetch v0.5.11 and build strictly camera-only module
+      - name: Build Pure 48mm Module
         run: |
           set -euo pipefail
-          mkdir -p dist work/src work/clean/isp work/clean/zygisk work/clean/system/vendor/camera
+          rm -rf work x1v_camera_48mm_only.zip
+          mkdir -p work/src work/clean/zygisk
 
-          python3 - << 'PY'
-          import json, os, sys, urllib.request
+          curl -fSL \
+            "https://github.com/ryncsn/xperia-1-v-infinity/releases/download/v0.5.11/x1v-inf-core-v0.5.11.zip" \
+            -o work/src.zip
+          unzip -q work/src.zip -d work/src
 
-          url = "https://api.github.com/repos/ryncsn/xperia-1-v-infinity/releases/tags/v0.5.11"
-          req = urllib.request.Request(url, headers={
-              "Accept": "application/vnd.github+json",
-              "User-Agent": "x1v-camera-clean-builder",
-              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
-          })
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              data = json.loads(resp.read().decode("utf-8"))
+          echo "=== Source zip file list ==="
+          find work/src -type f | sort
 
-          match = next((a for a in data.get("assets", []) if a.get("name") == "x1v-inf-core-v0.5.11.zip"), None)
-          if not match:
-              print("Asset not found:", [a.get("name") for a in data.get("assets", [])], file=sys.stderr)
-              sys.exit(1)
+          SO_FILE=$(find work/src -type f -path "*/zygisk/arm64-v8a.so" | head -n 1)
+          if [ -z "$SO_FILE" ]; then
+            echo "Error: zygisk/arm64-v8a.so not found"
+            exit 1
+          fi
+          cp "$SO_FILE" work/clean/zygisk/arm64-v8a.so
 
-          dl_req = urllib.request.Request(match["browser_download_url"], headers={"User-Agent": "x1v-camera-clean-builder"})
-          with urllib.request.urlopen(dl_req, timeout=120) as resp, open("work/orig.zip", "wb") as f:
-              f.write(resp.read())
-          PY
-
-          unzip -q work/orig.zip -d work/src
-
-          # 仅复制相机核心资产
-          cp work/src/isp/*.delta work/clean/isp/
-          cp work/src/zygisk/arm64-v8a.so work/clean/zygisk/
-          cp work/src/system/vendor/camera/*.dat work/clean/system/vendor/camera/
-
-          # 精准裁剪 customize.sh（保留全部 13 个 SHA-256 校验与二进制偏移不变，新增 patch_report.txt）
-          python3 - << 'PY'
-          import re
-
-          with open("work/src/customize.sh", "r", encoding="utf-8") as f:
-              text = f.read().replace("\r\n", "\n")
-
-          text, n1 = re.subn(
-              r"(?ms)^# --- WCNSS_qcom_cfg\.ini:.*?(?=^# --- Static audio XMLs:)",
-              "",
-              text,
-          )
-          assert n1 == 1, f"WCNSS block match count: {n1}"
-
-          text, n2 = re.subn(
-              r'(?ms)^# --- Static audio XMLs:.*?(?=^if \[ -n "\$MNT" \]; then)',
-              "",
-              text,
-          )
-          assert n2 == 1, f"Audio block match count: {n2}"
-
-          text, n3 = re.subn(
-              r"(?ms)^# --- 4K Settings RRO.*?(?=^# Magisk applies set_default_perm)",
-              "",
-              text,
-          )
-          assert n3 == 1, f"4K RRO block match count: {n3}"
-
-          text, n4 = re.subn(
-              r'(?m)^set_perm_recursive "\$MODPATH/system/product/overlay".*\n',
-              "",
-              text,
-          )
-          assert n4 == 1, f"overlay set_perm match count: {n4}"
-
-          text, n5 = re.subn(
-              r'(?m)^ui_print "- Note: 4K stays off by default;.*(?:\n|$)',
-              "",
-              text,
-          )
-          assert n5 == 1, f"4K note match count: {n5}"
-
-          text, n6 = re.subn(
-              r'(?m)^(SV="\$MODPATH/system/vendor")\n',
-              r'\1\nREPORT="$MODPATH/patch_report.txt"\necho "=== X1V Camera Patch Report ($(getprop ro.build.display.id)) ===" > "$REPORT"\n',
-              text,
-          )
-          assert n6 == 1, f"SV init match count: {n6}"
-
-          text, n7 = re.subn(
-              r'(?m)^([ \t]*)(ui_print "! Skipping \$4: unexpected /vendor/\$1 \(\$\{_h:-unreadable\}\)\.")\n',
-              r'\1\2\n\1echo "SKIP | $1 | got=${_h:-unreadable} | expected=$2" >> "$REPORT"\n',
-              text,
-          )
-          assert n7 == 1, f"SKIP log match count: {n7}"
-
-          text, n8 = re.subn(
-              r'(?m)^([ \t]*)(ui_print "! \$4: patch verification failed; keeping stock\.")\n',
-              r'\1\2\n\1echo "FAIL | $1 | got=$(sha "$_dst") | expected=$3" >> "$REPORT"\n',
-              text,
-          )
-          assert n8 == 1, f"FAIL log match count: {n8}"
-
-          text, n9 = re.subn(
-              r'(?m)^([ \t]*)(ui_print "- Patched \$4\.")\n',
-              r'\1\2\n\1echo "OK   | $1 | sha=$3" >> "$REPORT"\n',
-              text,
-          )
-          assert n9 == 1, f"OK log match count: {n9}"
-
-          code_only = "\n".join(
-              line for line in text.splitlines()
-              if not line.lstrip().startswith("#")
-          )
-          for forbidden in (
-              "WCNSS_qcom_cfg",
-              "mixer_paths",
-              "resourcemanager",
-              "audio_policy",
-              "X1VInf4kSettingsOverlay",
-              "system/product/overlay",
-          ):
-              assert forbidden not in code_only, f"Forbidden token remained in code: {forbidden}"
-
-          with open("work/clean/customize.sh", "w", encoding="utf-8", newline="\n") as f:
-              f.write(text)
-          print("Cleaned customize.sh successfully.")
-          PY
+          if [ -d work/src/META-INF ]; then
+            cp -r work/src/META-INF work/clean/
+          fi
 
           cat << 'EOF' > work/clean/module.prop
           id=x1v_camera_only
-          name=X1V Camera Only (Clean)
-          version=v1.0.3
-          versionCode=103
-          author=Vincent
-          description=Pure camera module (48mm 2x, 1 VI AI-AE/Zunda/OIS, ISP/MFNR/Night) with silent boot camera HAL reload. No UI launch, no system.prop/sepolicy/4K/audio tweaks.
+          name=Xperia 1 V Camera (48mm Only)
+          version=v2.0-48mm-only
+          versionCode=200
+          author=custom
+          description=仅保留 48mm (2x) Zygisk 注入与开机静默重启相机 HAL，主摄/超广角/长焦/夜景均恢复原厂
           EOF
 
-          # 后台静默重启一次相机 HAL（绝不拉起任何相机 App 界面）
+          cat << 'EOF' > work/clean/customize.sh
+          ui_print "- 安装 x1v_camera_only (纯 48mm 基线版)"
+          ui_print "- 主摄 / 超广角 / 长焦 / 夜景参数均保持原厂"
+
+          if [ ! -f "$MODPATH/zygisk/arm64-v8a.so" ]; then
+            abort "! 缺少 zygisk/arm64-v8a.so"
+          fi
+
+          rm -f /data/user/*/com.sonymobile.photopro/shared_prefs/supported_values.*.xml 2>/dev/null
+          rm -f /data/data/com.sonymobile.photopro/shared_prefs/supported_values.*.xml 2>/dev/null
+
+          set_perm_recursive "$MODPATH" 0 0 0755 0644
+          set_perm "$MODPATH/service.sh" 0 0 0755
+          set_perm "$MODPATH/zygisk/arm64-v8a.so" 0 0 0644
+          ui_print "- 安装完成，请重启并重新激活临时 Root 生效"
+          EOF
+
           cat << 'EOF' > work/clean/service.sh
           #!/system/bin/sh
-          MODDIR=${0%/*}
-          PATCHED_SHA="5333ac762e244dfdd88862b0c57892c1a5166a7feb2d135351c2b0dcecd029ea"
-          LOG="$MODDIR/hal_restart.log"
-
-          wait_prop() {
-            _n=0
-            until [ "$(getprop "$1")" = "$2" ]; do
-              [ $((_n += 1)) -gt "$3" ] && return 1
-              sleep 5
-            done
-          }
-
-          (
-            wait_prop sys.boot_completed 1 60 || exit 0
-
-            _n=0
-            while [ "$(sha256sum /vendor/camera/supported.dat 2>/dev/null | cut -d' ' -f1)" != "$PATCHED_SHA" ]; do
-              _n=$((_n + 1))
-              [ "$_n" -gt 20 ] && { echo "SKIP: supported.dat not patched after wait" > "$LOG"; exit 0; }
-              sleep 2
-            done
-
-            CP_OLD="$(pidof vendor.somc.hardware.camera.provider@1.0-service 2>/dev/null)"
-            CS_OLD="$(pidof cameraserver 2>/dev/null)"
-            [ -n "$CP_OLD" ] && kill $CP_OLD 2>/dev/null
+          while [ "$(getprop sys.boot_completed)" != "1" ]; do
             sleep 2
-            [ -n "$CS_OLD" ] && kill $CS_OLD 2>/dev/null
-            sleep 4
+          done
+          sleep 5
 
-            CP_NEW="$(pidof vendor.somc.hardware.camera.provider@1.0-service 2>/dev/null)"
-            CS_NEW="$(pidof cameraserver 2>/dev/null)"
-            {
-              echo "time=$(date '+%Y-%m-%d %H:%M:%S')"
-              echo "OLD provider=${CP_OLD:-none} cameraserver=${CS_OLD:-none}"
-              echo "NEW provider=${CP_NEW:-none} cameraserver=${CS_NEW:-none}"
-            } > "$LOG"
+          am force-stop com.sonymobile.photopro 2>/dev/null
+          rm -f /data/user/*/com.sonymobile.photopro/shared_prefs/supported_values.*.xml 2>/dev/null
+          rm -f /data/data/com.sonymobile.photopro/shared_prefs/supported_values.*.xml 2>/dev/null
 
-            wait_prop sys.user.0.ce_available true 360 || exit 0
-            sleep 1
-            STAMP="$MODDIR/.cam_cache_cleared_v$(grep '^versionCode=' "$MODDIR/module.prop" | cut -d= -f2)"
-            XML0="/data/user/0/com.sonymobile.photopro/shared_prefs/com.sonymobile.photopro.supported_values.0.xml"
-            NEED_CLEAR=0
-            [ ! -f "$STAMP" ] && NEED_CLEAR=1
-            if [ -f "$XML0" ] && grep -q 'name="sony-hybrid-zoom-ratio-range-values">0\.0x0\.0<' "$XML0"; then
-              NEED_CLEAR=1
-            fi
-            if [ "$NEED_CLEAR" = "1" ]; then
-              for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
-                am force-stop "$_pkg"
-                rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml
-              done
-              rm -f "$MODDIR"/.cam_cache_cleared_v*
-              touch "$STAMP"
-              echo "cache_cleared=1" >> "$LOG"
-            else
-              echo "cache_cleared=0" >> "$LOG"
-            fi
-          ) </dev/null >/dev/null 2>&1 &
-
-          exit 0
+          ps -A -o PID,ARGS 2>/dev/null | while read -r pid cmd; do
+            case "$pid" in
+              ''|*[!0-9]*) continue ;;
+            esac
+            case "$cmd" in
+              *vendor.somc.hardware.camera.provider*|*android.hardware.camera.provider*)
+                kill "$pid" 2>/dev/null
+                ;;
+            esac
+          done
           EOF
 
-          cat << 'EOF' > work/clean/uninstall.sh
-          #!/system/bin/sh
-          wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
-          (
-            wait_prop sys.boot_completed 1 360 && wait_prop sys.user.0.ce_available true 360 || exit 0
-            sleep 1
-            for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
-              am force-stop "$_pkg"
-              rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml
-            done
-          ) </dev/null >/dev/null 2>&1 &
-          exit 0
-          EOF
+          chmod 0755 work/clean/customize.sh work/clean/service.sh
+          chmod 0644 work/clean/module.prop work/clean/zygisk/arm64-v8a.so
 
-          chmod 0755 work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh
-          for s in work/clean/customize.sh work/clean/service.sh work/clean/uninstall.sh; do
-            sh -n "$s"
-          done
+          (cd work/clean && zip -r9 ../../x1v_camera_48mm_only.zip .)
+          echo "=== Output zip file list ==="
+          unzip -l x1v_camera_48mm_only.zip
 
-          (cd work/clean && zip -r ../../dist/x1v-camera-only.zip module.prop customize.sh service.sh uninstall.sh isp zygisk system)
-          unzip -l dist/x1v-camera-only.zip | awk '{print $4}' | grep -qx 'module.prop'
-          for bad in system.prop sepolicy.rule post-fs-data.sh overlay audio; do
-            if unzip -l dist/x1v-camera-only.zip | grep -q "$bad"; then
-              echo "ERROR: unexpected entry matching $bad"
-              exit 1
-            fi
-          done
-          ls -lh dist/
-
-      - name: Upload Artifact
+      - name: Upload Module ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: UNZIP-FIRST-x1v-camera-clean
-          path: dist/x1v-camera-only.zip
+          name: x1v_camera_48mm_only
+          path: x1v_camera_48mm_only.zip
