@@ -1,22 +1,13 @@
-name: Build x1v_camera_only (48mm Only)
+name: Build x1v_camera_only (Pure 48mm)
 
 on:
   push:
   workflow_dispatch:
     inputs:
-      mode:
-        description: "构建模式：48mm_complete(推荐，保留非调参类相机HAL配置+Zygisk+Props) / zygisk_only(仅Zygisk+Props)"
-        required: true
-        default: "48mm_complete"
-        type: choice
-        options:
-          - 48mm_complete
-          - zygisk_only
-      keep_original_id:
-        description: "是否沿用原包 module.prop 的 id（若日志提示 .so 硬编码了原模块路径则勾选）"
+      zip_url:
+        description: "原包下载链接（默认 v0.5.11，也可粘贴 v0.5.21 直链以提取最新 zygisk .so）"
         required: false
-        default: false
-        type: boolean
+        default: "https://github.com/ryncsn/xperia-1-v-infinity/releases/download/v0.5.11/x1v-inf-core-v0.5.11.zip"
 
 jobs:
   build:
@@ -24,336 +15,179 @@ jobs:
     steps:
       - name: Build Pure 48mm Module
         env:
-          BUILD_MODE: ${{ github.event.inputs.mode || '48mm_complete' }}
-          KEEP_ORIG_ID: ${{ github.event.inputs.keep_original_id || 'false' }}
+          ZIP_URL: ${{ github.event.inputs.zip_url || 'https://github.com/ryncsn/xperia-1-v-infinity/releases/download/v0.5.11/x1v-inf-core-v0.5.11.zip' }}
         run: |
           set -euo pipefail
           rm -rf work x1v_camera_48mm_only.zip
           mkdir -p work/src work/clean/zygisk
 
-          echo "=== 1. 下载并解压原包 ==="
-          curl -fSL \
-            "https://github.com/ryncsn/xperia-1-v-infinity/releases/download/v0.5.11/x1v-inf-core-v0.5.11.zip" \
-            -o work/src.zip
+          curl -fSL "$ZIP_URL" -o work/src.zip
           unzip -q work/src.zip -d work/src
 
-          echo "=== 2. 原包完整文件清单 ==="
-          find work/src -type f | sort
-
-          # 提取原包 ID（备用）
-          ORIG_ID=""
-          if [ -f work/src/module.prop ]; then
-            ORIG_ID=$(grep -E '^id=' work/src/module.prop | head -n 1 | cut -d'=' -f2- | tr -d '\r' || true)
-            echo "原包 module.prop id: ${ORIG_ID:-<none>}"
-          fi
-
-          echo "=== 3. 提取 Zygisk 模块 ==="
-          SO_FILE=$(find work/src -type f -path "*/zygisk/arm64-v8a.so" | head -n 1 || true)
+          SO_FILE=$(find work/src -type f -path "*/zygisk/arm64-v8a.so" | head -n 1)
           if [ -z "$SO_FILE" ]; then
             echo "Error: zygisk/arm64-v8a.so not found"
             exit 1
           fi
           cp "$SO_FILE" work/clean/zygisk/arm64-v8a.so
 
-          # 打印 .so 内部关键字符串线索（确认是否有硬编码路径或开关属性）
-          echo "=== 4. 分析 arm64-v8a.so 内置路径与属性线索 ==="
-          strings "$SO_FILE" | grep -iE 'x1v|inf|cam2x|48mm|isz|persist\.|ro\.somc|ro\.vendor|/data/adb|/vendor/|/odm/|photopro|videopro' | sort -u | head -n 100 || true
-
-          # 保留 META-INF
           if [ -d work/src/META-INF ]; then
             cp -r work/src/META-INF work/clean/
           fi
 
-          # 保留 sepolicy.rule
-          if [ -f work/src/sepolicy.rule ]; then
-            cp work/src/sepolicy.rule work/clean/sepolicy.rule
-            echo "已保留 sepolicy.rule"
-          fi
-
-          echo "=== 5. 智能筛选 system.prop（仅留相机/48mm相关属性） ==="
-          if [ -f work/src/system.prop ]; then
-            echo "--- 原包 system.prop 全文 ---"
-            cat work/src/system.prop
-            echo "--- 筛选结果 ---"
-            : > work/clean/system.prop
-            while IFS= read -r line || [ -n "$line" ]; do
-              clean_line=$(printf '%s' "$line" | tr -d '\r')
-              case "$clean_line" in
-                ""|\#*) continue ;;
-              esac
-              # 命中相机/48mm/2x/isz 相关，同时排除 4K/显示/音频/画质调参类
-              if printf '%s\n' "$clean_line" | grep -iqE 'cam|48mm|2x|isz|zoom|focal|photopro|videopro|somc\.camera' \
-                 && ! printf '%s\n' "$clean_line" | grep -iqE '4k|display|density|dpi|audio|hifi|dac|fir|night|mfnr|hdr|thermal|tele|ultrawide'; then
-                printf '%s\n' "$clean_line" >> work/clean/system.prop
-                echo "[KEEP PROP] $clean_line"
-              else
-                echo "[DROP PROP] $clean_line"
-              fi
-            done < work/src/system.prop
-            if [ ! -s work/clean/system.prop ]; then
-              rm -f work/clean/system.prop
-            fi
-          fi
-
-          # 打印原包脚本中与相机有关的片段，方便确认是否还有额外动作
-          for s in post-fs-data.sh service.sh customize.sh; do
-            if [ -f "work/src/$s" ]; then
-              echo "=== 原包 $s 相机相关线索 ==="
-              grep -inE 'cam|48|2x|isz|photopro|videopro|resetprop|vendor' "work/src/$s" | head -n 60 || true
-            fi
-          done
-
-          echo "=== 6. 按模式筛选 HAL/Vendor/ODM 相机配置 (MODE=${BUILD_MODE}) ==="
-          if [ "$BUILD_MODE" = "48mm_complete" ]; then
-            while IFS= read -r f; do
-              rel="${f#work/src/}"
-              # 只检查 system/ vendor/ odm/ product/ 下的文件
-              case "$rel" in
-                system/*|vendor/*|odm/*|product/*) ;;
-                *) continue ;;
-              esac
-
-              # 必须和相机相关
-              if ! printf '%s\n' "$rel" | grep -iqE 'camera|camx|chi|somc.*cam|photopro|videopro|isz|48mm|2x'; then
-                echo "[DROP NON-CAM] $rel"
-                continue
-              fi
-
-              # 剔除画质调参二进制（主摄/超广角/长焦/夜景调校）、显示覆盖层、音频文件
-              if printf '%s\n' "$rel" | grep -iqE 'chromatix|tuned|\.bin$|mfnr|night|hdr|ois|tele|ultrawide|4k|overlay|display|audio|hifi|mixer|acdb|fir'; then
-                echo "[DROP TUNING/OTHER] $rel"
-                continue
-              fi
-
-              mkdir -p "work/clean/$(dirname "$rel")"
-              cp -a "$f" "work/clean/$rel"
-              echo "[KEEP CAM FILE] $rel"
-            done < <(find work/src -type f | sort)
-          fi
-
-          # 确定最终模块 ID
-          FINAL_ID="x1v_camera_only"
-          if [ "$KEEP_ORIG_ID" = "true" ] && [ -n "$ORIG_ID" ]; then
-            FINAL_ID="$ORIG_ID"
-          fi
-          echo "最终 module.prop id: $FINAL_ID"
-
-          cat << EOF > work/clean/module.prop
-          id=${FINAL_ID}
-          name=Xperia 1 V Camera (48mm Only)
-          version=v2.1-48mm-only-${BUILD_MODE}
-          versionCode=210
+          cat << 'EOF' > work/clean/module.prop
+          id=x1v_camera_only
+          name=Xperia 1 V Camera (Pure 48mm Only)
+          version=v3.0-pure-48mm
+          versionCode=300
           author=custom
-          description=仅保留 48mm (2x) Zygisk 注入与必要相机配置，适配临时 Root 自动补载属性并双重启相机 HAL/cameraserver，画质保持原厂
+          description=仅保留 IMX888 48mm (2x) 无损变焦补丁 (supported.dat + Zygisk)，主摄/超广角/长焦/夜景/音频/4K 全部保持原厂
           EOF
 
           cat << 'EOF' > work/clean/customize.sh
-          ui_print "- 安装 Xperia 1 V Camera (48mm Only)"
-          ui_print "- 主摄 / 超广角 / 长焦 / 夜景调参均保持原厂"
+          #!/system/bin/sh
+          case "$(getprop ro.product.vendor.device) $(getprop ro.product.odm.device) $(getprop ro.product.device) $(getprop ro.vendor.ltalabel.model)" in
+            *XQ-DQ*|*pdx234*|*SO-51D*|*SOG10*|*A301SO*) ;;
+            *) abort "! 仅支持 Sony Xperia 1 V" ;;
+          esac
 
           if [ ! -f "$MODPATH/zygisk/arm64-v8a.so" ]; then
             abort "! 缺少 zygisk/arm64-v8a.so"
           fi
 
-          # 清理 Photo Pro / Video Pro 能力缓存（不删用户个人设置）
-          for pkg in com.sonymobile.photopro com.sonymobile.videopro; do
-            rm -f /data/user/*/"$pkg"/shared_prefs/supported_values.*.xml 2>/dev/null
-            rm -f /data/data/"$pkg"/shared_prefs/supported_values.*.xml 2>/dev/null
-            rm -f /data/user/*/"$pkg"/shared_prefs/*capability*.xml 2>/dev/null
-            rm -rf /data/user/*/"$pkg"/cache/* 2>/dev/null
+          SV="$MODPATH/system/vendor"
+          V=/vendor
+          MNT="${TMPDIR:-/dev}/x1v_vendor_$$"
+          if ! grep -q ' /vendor overlay' /proc/mounts && mkdir -p "$MNT" && mount -o bind /vendor "$MNT" && [ -r "$MNT/build.prop" ]; then
+            V="$MNT"
+          else
+            umount "$MNT"; rmdir "$MNT"; MNT=
+          fi 2>/dev/null
+
+          sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+          le32() {
+            for _v; do
+              printf '\\%03o\\%03o\\%03o\\%03o' $((_v & 255)) $((_v >> 8 & 255)) $((_v >> 16 & 255)) $((_v >> 24 & 255))
+            done
+          }
+
+          STOCK_SHA="5e20fd0a9e39f6b4c70650ad1021727d63e820a10684d7939051d18b1e4ca642"
+          PATCH_SHA="5333ac762e244dfdd88862b0c57892c1a5166a7feb2d135351c2b0dcecd029ea"
+          DST="$SV/camera/supported.dat"
+          CUR_SHA=$(sha "$V/camera/supported.dat")
+
+          if [ "$CUR_SHA" != "$STOCK_SHA" ] && [ "$CUR_SHA" != "$PATCH_SHA" ]; then
+            [ -n "$MNT" ] && { umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null; }
+            abort "! /vendor/camera/supported.dat 哈希不匹配 67.2.A.3.178 (${CUR_SHA:-unreadable})"
+          fi
+
+          mkdir -p "${DST%/*}" && cp "$V/camera/supported.dat" "$DST" || abort "! 复制 supported.dat 失败"
+
+          if [ "$CUR_SHA" = "$STOCK_SHA" ]; then
+            ISO=$(le32 1 0x10000 25 3200  1 0x1010000 25 3200  2 0x10001 25 1000  2 0x10100 64 2000  2 0x10000 25 2000)
+            while read -r _o _b; do
+              [ -z "$_o" ] || printf "$_b" | dd of="$DST" bs=1 seek="$_o" conv=notrunc 2>/dev/null || break
+            done <<PATCH_EOF
+          279820 $(le32 11)
+          279920 $ISO
+          290953 \001\001\000$(le32 0x41855555 0x40000000 0x40600000)
+          589800 $(le32 0x40c00000)
+          589808 $(le32 0x40c00000)
+          861724 $(le32 11)
+          861824 $ISO
+          872857 \001\001\000$(le32 0x41855555 0x40000000 0x40c00000)
+          PATCH_EOF
+          fi
+
+          if [ -n "$MNT" ]; then
+            umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null
+            rmdir "$MNT" 2>/dev/null
+          fi
+
+          if [ "$(sha "$DST")" != "$PATCH_SHA" ]; then
+            rm -f "$DST"
+            abort "! supported.dat 补丁校验失败"
+          fi
+          ui_print "- 已生成并校验 supported.dat (IMX888 48mm 2x 无损变焦)"
+
+          for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
+            rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml 2>/dev/null
           done
 
           set_perm_recursive "$MODPATH" 0 0 0755 0644
           set_perm "$MODPATH/service.sh" 0 0 0755
           set_perm "$MODPATH/action.sh" 0 0 0755
-          set_perm "$MODPATH/zygisk/arm64-v8a.so" 0 0 0644
-
-          ui_print "- 安装完成"
-          ui_print "- 提示：临时 Root 激活后可直接在 KSU 点击本模块【执行】完成热重载与自检"
+          set_perm "$MODPATH/uninstall.sh" 0 0 0755
+          set_perm_recursive "$SV" 0 0 0755 0644 u:object_r:vendor_file:s0
+          ui_print "- 安装完成（其余画质/音频/4K 均保持原厂），请重启并重新激活临时 Root"
           EOF
 
           cat << 'EOF' > work/clean/service.sh
           #!/system/bin/sh
-          MODDIR="${0%/*}"
-          LOG="/data/local/tmp/x1v_48mm_service.log"
+          wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 2; done; }
 
-          {
-            echo "=== $(date '+%F %T') service.sh start ==="
+          (
+            wait_prop sys.boot_completed 1 180 && wait_prop sys.user.0.ce_available true 180 || exit 0
+            sleep 3
 
-            # 等待系统启动与存储解密完成
-            while [ "$(getprop sys.boot_completed)" != "1" ]; do
-              sleep 2
-            done
-            sleep 5
-
-            # 1. 临时 Root 补载 sepolicy.rule
-            if [ -f "$MODDIR/sepolicy.rule" ] && [ -x /data/adb/ksu/bin/ksud ]; then
-              /data/adb/ksu/bin/ksud sepolicy apply "$MODDIR/sepolicy.rule" 2>&1 || true
-              echo "[ok] applied sepolicy.rule"
-            fi
-
-            # 2. 临时 Root 补写 system.prop（防止开机后激活临时 Root 导致 prop 未加载）
-            RESETPROP=""
-            for bin in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop "$(command -v resetprop 2>/dev/null)"; do
-              if [ -n "$bin" ] && [ -x "$bin" ]; then
-                RESETPROP="$bin"
-                break
-              fi
+            for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
+              [ -d "/data/user/0/$_pkg" ] || continue
+              am force-stop "$_pkg" 2>/dev/null || true
+              rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml 2>/dev/null || true
             done
 
-            if [ -f "$MODDIR/system.prop" ] && [ -n "$RESETPROP" ]; then
-              while IFS='=' read -r k v || [ -n "$k" ]; do
-                k=$(printf '%s' "$k" | tr -d '\r')
-                v=$(printf '%s' "$v" | tr -d '\r')
-                case "$k" in
-                  ""|\#*) continue ;;
-                esac
-                "$RESETPROP" -n "$k" "$v" 2>/dev/null || "$RESETPROP" "$k" "$v" 2>/dev/null || true
-                echo "[prop] $k=$v"
-              done < "$MODDIR/system.prop"
-            fi
-
-            # 3. 强停相机 App 并清理能力缓存
-            for pkg in com.sonymobile.photopro com.sonymobile.videopro; do
-              am force-stop "$pkg" 2>/dev/null || true
-              rm -f /data/user/*/"$pkg"/shared_prefs/supported_values.*.xml 2>/dev/null || true
-              rm -f /data/data/"$pkg"/shared_prefs/supported_values.*.xml 2>/dev/null || true
-              rm -f /data/user/*/"$pkg"/shared_prefs/*capability*.xml 2>/dev/null || true
-              rm -rf /data/user/*/"$pkg"/cache/* 2>/dev/null || true
-            done
-
-            # 4. 先重启 Sony Camera HAL，再重启 cameraserver，强制刷新静态能力表
-            ps -A -o PID,ARGS 2>/dev/null | while read -r pid cmd; do
-              case "$pid" in ''|*[!0-9]*) continue ;; esac
+            for p in /proc/[0-9]*; do
+              pid="${p#/proc/}"
+              cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
               case "$cmd" in
-                *vendor.somc.hardware.camera.provider*|*android.hardware.camera.provider*)
-                  echo "[kill HAL] $pid $cmd"
-                  kill "$pid" 2>/dev/null || true
-                  ;;
+                *vendor.somc.hardware.camera.provider*) kill "$pid" 2>/dev/null || true ;;
               esac
             done
-
-            sleep 1
-
-            ps -A -o PID,ARGS 2>/dev/null | while read -r pid cmd; do
-              case "$pid" in ''|*[!0-9]*) continue ;; esac
-              case "$cmd" in
-                */cameraserver|cameraserver|*/cameraserver\ *)
-                  echo "[kill cameraserver] $pid $cmd"
-                  kill "$pid" 2>/dev/null || true
-                  ;;
-              esac
-            done
-
-            echo "=== $(date '+%F %T') service.sh done ==="
-          } > "$LOG" 2>&1
+          ) </dev/null >/dev/null 2>&1 &
+          exit 0
           EOF
 
           cat << 'EOF' > work/clean/action.sh
           #!/system/bin/sh
-          MODDIR="${0%/*}"
-
-          echo "========================================"
-          echo " Xperia 1 V 48mm 热重载 & 状态自检"
-          echo "========================================"
-
-          echo "[1/4] 检查上一次运行状态（清理前快照）"
-          PP_PID=$(pidof com.sonymobile.photopro 2>/dev/null || true)
-          if [ -n "$PP_PID" ]; then
-            echo "  Photo Pro 当前运行中 (PID=$PP_PID)"
-            if grep -qiE 'x1v_camera_only|x1v|arm64-v8a\.so' "/proc/$PP_PID/maps" 2>/dev/null; then
-              echo "  [OK] 已检测到 Zygisk .so 注入进 Photo Pro"
-            else
-              echo "  [WARN] Photo Pro 内存中未发现 .so（请检查 KSU 卸载模块/Umount 与 Zygisk 排除列表）"
-            fi
-          else
-            echo "  Photo Pro 当前未运行"
-          fi
-
-          SV_FILE=$(ls /data/user/0/com.sonymobile.photopro/shared_prefs/supported_values.*.xml 2>/dev/null | head -n 1 || true)
-          if [ -n "$SV_FILE" ]; then
-            echo "  能力缓存文件: $SV_FILE"
-            grep -iE '48|2x|crop|zoom|focal|wide' "$SV_FILE" | head -n 10 || echo "  (未匹配到 48mm/zoom 字段)"
-          else
-            echo "  当前无 supported_values 缓存文件"
-          fi
-
-          echo "  最近 X1V/Zygisk 日志:"
-          logcat -d 2>/dev/null | grep -iE 'X1VINF|Cam2x|Patched|x1v_camera' | tail -n 8 || echo "  (暂无相关日志)"
-
-          echo ""
-          echo "[2/4] 补载 SELinux 规则与相机 Props"
-          if [ -f "$MODDIR/sepolicy.rule" ] && [ -x /data/adb/ksu/bin/ksud ]; then
-            /data/adb/ksu/bin/ksud sepolicy apply "$MODDIR/sepolicy.rule" 2>/dev/null || true
-            echo "  已补载 sepolicy.rule"
-          fi
-
-          RESETPROP=""
-          for bin in /data/adb/ksu/bin/resetprop /data/adb/ap/bin/resetprop "$(command -v resetprop 2>/dev/null)"; do
-            if [ -n "$bin" ] && [ -x "$bin" ]; then
-              RESETPROP="$bin"
-              break
-            fi
+          for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
+            [ -d "/data/user/0/$_pkg" ] || continue
+            am force-stop "$_pkg" 2>/dev/null || true
+            rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml 2>/dev/null || true
           done
-          if [ -f "$MODDIR/system.prop" ] && [ -n "$RESETPROP" ]; then
-            while IFS='=' read -r k v || [ -n "$k" ]; do
-              k=$(printf '%s' "$k" | tr -d '\r')
-              v=$(printf '%s' "$v" | tr -d '\r')
-              case "$k" in ''|\#*) continue ;; esac
-              "$RESETPROP" -n "$k" "$v" 2>/dev/null || "$RESETPROP" "$k" "$v" 2>/dev/null || true
-              echo "  [prop] $k=$v"
-            done < "$MODDIR/system.prop"
-          else
-            echo "  无额外 system.prop 需要写入"
-          fi
 
-          echo ""
-          echo "[3/4] 强制停止 Photo Pro / Video Pro 并清理能力缓存"
-          for pkg in com.sonymobile.photopro com.sonymobile.videopro; do
-            am force-stop "$pkg" 2>/dev/null || true
-            rm -f /data/user/*/"$pkg"/shared_prefs/supported_values.*.xml 2>/dev/null || true
-            rm -f /data/data/"$pkg"/shared_prefs/supported_values.*.xml 2>/dev/null || true
-            rm -f /data/user/*/"$pkg"/shared_prefs/*capability*.xml 2>/dev/null || true
-            rm -rf /data/user/*/"$pkg"/cache/* 2>/dev/null || true
-          done
-          echo "  缓存已清理"
-
-          echo ""
-          echo "[4/4] 双重启 Sony Camera HAL 与 cameraserver"
-          ps -A -o PID,ARGS 2>/dev/null | while read -r pid cmd; do
-            case "$pid" in ''|*[!0-9]*) continue ;; esac
+          for p in /proc/[0-9]*; do
+            pid="${p#/proc/}"
+            cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
             case "$cmd" in
-              *vendor.somc.hardware.camera.provider*|*android.hardware.camera.provider*)
+              *vendor.somc.hardware.camera.provider*)
+                echo "[RESTART HAL] PID=$pid"
                 kill "$pid" 2>/dev/null || true
-                echo "  已重启 HAL (旧 PID=$pid)"
                 ;;
             esac
           done
-          sleep 1
-          ps -A -o PID,ARGS 2>/dev/null | while read -r pid cmd; do
-            case "$pid" in ''|*[!0-9]*) continue ;; esac
-            case "$cmd" in
-              */cameraserver|cameraserver|*/cameraserver\ *)
-                kill "$pid" 2>/dev/null || true
-                echo "  已重启 cameraserver (旧 PID=$pid)"
-                ;;
-            esac
-          done
-
           sleep 2
-          echo "  当前存活进程:"
-          ps -A -o PID,ARGS 2>/dev/null | grep -E 'camera\.provider|/cameraserver' | grep -v grep || true
-          echo "========================================"
-          echo " 完成！现在直接冷启动 Photo Pro 查看 48mm。"
-          echo " 若仍无 48mm，打开 Photo Pro 后再点一次【执行】即可看到完整注入诊断。"
-          echo "========================================"
+          echo "完成，请打开 Photo Pro / Video Pro。"
           EOF
 
-          chmod 0755 work/clean/customize.sh work/clean/service.sh work/clean/action.sh
+          cat << 'EOF' > work/clean/uninstall.sh
+          #!/system/bin/sh
+          wait_prop() { _n=0; until [ "$(getprop "$1")" = "$2" ]; do [ $((_n += 1)) -gt "$3" ] && return 1; sleep 5; done; }
+          (
+            wait_prop sys.boot_completed 1 360 && wait_prop sys.user.0.ce_available true 360 || exit 0
+            sleep 1
+            for _pkg in com.sonymobile.photopro jp.co.sony.mc.videopro com.sonymobile.cinemapro; do
+              [ -d "/data/user/0/$_pkg" ] || continue
+              am force-stop "$_pkg" 2>/dev/null || true
+              rm -f /data/user/*/"$_pkg"/shared_prefs/"$_pkg".supported_values.*.xml 2>/dev/null || true
+            done
+          ) </dev/null >/dev/null 2>&1 &
+          exit 0
+          EOF
+
+          chmod 0755 work/clean/customize.sh work/clean/service.sh work/clean/action.sh work/clean/uninstall.sh
           chmod 0644 work/clean/module.prop work/clean/zygisk/arm64-v8a.so
 
           (cd work/clean && zip -r9 "$GITHUB_WORKSPACE/x1v_camera_48mm_only.zip" .)
-          echo "=== 7. 最终产物文件清单 ==="
           unzip -l "$GITHUB_WORKSPACE/x1v_camera_48mm_only.zip"
 
       - name: Upload Module ZIP
